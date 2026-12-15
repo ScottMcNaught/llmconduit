@@ -1,12 +1,13 @@
 use clap::Parser;
 use llmconduit::AppOptions;
-use llmconduit::build_app_with_gateway_and_options;
 use llmconduit::cli::Cli;
 use llmconduit::cli::Commands;
 use llmconduit::cli::resolve_config_path;
 use llmconduit::cli::run_configure_flow;
 use llmconduit::config::Config;
+use llmconduit::log_rotation::spawn_cleanup;
 use llmconduit::raw::RawOutput;
+use llmconduit::reload::ReloadableApp;
 use llmconduit::request_log::analyze_request_log;
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
@@ -43,39 +44,99 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("{report}");
             Ok(())
         }
-        Some(Commands::Start { config, raw }) => {
+        Some(Commands::Start {
+            config,
+            raw,
+            model_route,
+        }) => {
             let path = resolve_config_path(config)?;
-            let config = Config::from_env_and_file(Some(&path))?;
-            let bind_addr = config.bind_addr;
-            let (app, _gateway) = build_app_with_gateway_and_options(
-                config,
+            let app = ReloadableApp::load(
+                path.clone(),
+                model_route,
                 raw.then(RawOutput::stdout),
                 app_options,
-            );
+            )
+            .await?;
+            let gateway = app.gateway();
+            let bind_addr = gateway.config().bind_addr;
+            run_debug_log_cleanup(gateway.config());
             let listener = TcpListener::bind(bind_addr).await?;
-            tracing::info!("llmconduit listening on {bind_addr}");
-            if app_options.with_debug_ui {
-                tracing::info!("debug UI available at http://{bind_addr}/debug");
-            }
+            log_listening(bind_addr);
+            log_debug_ui_status(&gateway, app_options, bind_addr);
             tracing::info!("using config file {}", path.display());
-            axum::serve(listener, app).await?;
+            drop(gateway);
+            axum::serve(listener, app.router()).await?;
             Ok(())
         }
         None => {
             let path = resolve_config_path(None)?;
-            let config = Config::from_env_and_file(Some(&path))?;
-            let bind_addr = config.bind_addr;
-            let (app, _gateway) = build_app_with_gateway_and_options(config, None, app_options);
+            let app = ReloadableApp::load(path.clone(), Vec::new(), None, app_options).await?;
+            let gateway = app.gateway();
+            let bind_addr = gateway.config().bind_addr;
+            run_debug_log_cleanup(gateway.config());
             let listener = TcpListener::bind(bind_addr).await?;
-            tracing::info!("llmconduit listening on {bind_addr}");
-            if app_options.with_debug_ui {
-                tracing::info!("debug UI available at http://{bind_addr}/debug");
-            }
+            log_listening(bind_addr);
+            log_debug_ui_status(&gateway, app_options, bind_addr);
             tracing::info!("using config file {}", path.display());
-            axum::serve(listener, app).await?;
+            drop(gateway);
+            axum::serve(listener, app.router()).await?;
             Ok(())
         }
     }
+}
+
+/// Log the startup banner with embedded build provenance (version, commit,
+/// dirty flag, UTC build time) so a running process is traceable to its source.
+fn log_listening(bind_addr: impl std::fmt::Display) {
+    tracing::info!(
+        "llmconduit {} commit={} dirty={} built={} listening on {bind_addr}",
+        env!("CARGO_PKG_VERSION"),
+        llmconduit::GIT_HASH,
+        llmconduit::GIT_DIRTY,
+        llmconduit::BUILD_TIME,
+    );
+}
+
+/// Log the debug-UI / dashboard availability honestly: when `--with-debug-ui`
+/// is set, the D7 startup decision may have REFUSED to register the protected
+/// routes (non-loopback bind without a token + validated https origin). The
+/// gateway holds the auth context iff the routes registered, so we key the
+/// message off `dashboard_auth().is_some()` rather than the flag alone — and the
+/// precise refusal reason was already logged by `build_app_*` at WARN.
+fn log_debug_ui_status(
+    gateway: &llmconduit::engine::Gateway,
+    options: AppOptions,
+    bind_addr: impl std::fmt::Display,
+) {
+    if !options.with_debug_ui {
+        return;
+    }
+    if gateway.dashboard_auth().is_some() {
+        tracing::info!("debug UI + dashboard available at http://{bind_addr}/debug and /dashboard");
+    } else {
+        tracing::warn!(
+            "--with-debug-ui set but /debug and /dashboard were NOT registered \
+             (see the dashboard auth WARN above)"
+        );
+    }
+}
+
+/// Spawn opt-in age-based cleanup of debug/request-log dump files. No-op unless
+/// `debug_log_max_age_hours` is set. Cleanup runs on the blocking pool, never
+/// blocking serve startup. The artifact/dump prune spans every configured log
+/// directory; the destructive orphan `.work/` sweep is scoped to `turn_capture_dir`
+/// ALONE (F1f review r1 — turn capture is the sole creator of `.work/<id>/` subdirs,
+/// so the sweep must never touch a request-log dir).
+fn run_debug_log_cleanup(config: &Config) {
+    let max_age_hours = config.debug_log_max_age_hours;
+    if max_age_hours.is_none() {
+        return;
+    }
+    spawn_cleanup(
+        config.debug_log_dirs(),
+        config.turn_capture_dir.clone(),
+        max_age_hours,
+    );
 }
 
 fn init_tracing(raw_active: bool) {
@@ -105,6 +166,7 @@ mod tests {
         assert!(command_uses_dedicated_terminal(&Some(Commands::Start {
             config: None,
             raw: true,
+            model_route: Vec::new(),
         })));
     }
 
@@ -114,6 +176,7 @@ mod tests {
         assert!(!command_uses_dedicated_terminal(&Some(Commands::Start {
             config: None,
             raw: false,
+            model_route: Vec::new(),
         })));
         assert!(!command_uses_dedicated_terminal(&Some(
             Commands::AnalyzeLog {

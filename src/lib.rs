@@ -1,17 +1,55 @@
 pub mod adapters;
 pub mod cli;
 pub mod config;
+pub mod dashboard_api;
+pub mod dashboard_auth;
+pub mod dashboard_flow;
+pub mod dashboard_ui;
+pub mod dashboard_ws;
 pub mod debug_ui;
 pub mod engine;
 pub mod error;
 pub mod http;
+pub mod log_rotation;
+pub mod metrics;
 pub mod models;
 pub mod monitor;
+pub(crate) mod proxy_headers;
 pub mod raw;
+pub(crate) mod redaction;
+pub mod reload;
 pub mod replay;
 pub mod request_log;
 pub mod search;
+pub(crate) mod sse_guard;
+/// Crate-internal, test-only peak-allocation probe (the crate's single
+/// `#[global_allocator]`), shared by the `sse_guard` reject-path and
+/// `dashboard_flow::capture_body` heap-bound tests.
+#[cfg(test)]
+pub(crate) mod test_alloc_probe;
+pub(crate) mod tool_delta_gate;
+pub mod turn_capture;
 pub mod upstream;
+pub mod vision;
+
+/// Build provenance, embedded at compile time by `build.rs`: git short commit,
+/// working-tree dirty flag, and UTC build timestamp. Surfaced in `--version`
+/// (see [`VERSION`]) and the startup log so a running process is traceable to
+/// the exact source commit it was built from.
+pub const GIT_HASH: &str = env!("LLMCONDUIT_GIT_HASH");
+/// `"true"` if the working tree had uncommitted changes at build time.
+pub const GIT_DIRTY: &str = env!("LLMCONDUIT_GIT_DIRTY");
+/// UTC build timestamp (`YYYY-MM-DDTHH:MM:SSZ`), or `unknown`.
+pub const BUILD_TIME: &str = env!("LLMCONDUIT_BUILD_TIME");
+/// `--version` string: `"<semver> (<short-hash>, <build-time>)"`.
+pub const VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (",
+    env!("LLMCONDUIT_GIT_HASH"),
+    ", ",
+    env!("LLMCONDUIT_BUILD_TIME"),
+    ")"
+);
 
 use crate::config::Config;
 use crate::engine::Gateway;
@@ -23,7 +61,13 @@ use crate::replay::ReplayStore;
 use crate::search::BraveSearchClient;
 use crate::upstream::FailoverUpstreamClient;
 use crate::upstream::FailoverUpstreamProvider;
+use crate::upstream::ModelRouteSpec;
 use crate::upstream::ReqwestUpstreamClient;
+use crate::upstream::RouteUpstreamProvider;
+use crate::upstream::RoutingUpstreamClient;
+use crate::upstream::RoutingUpstreamProvider;
+use crate::vision::ImageCache;
+use crate::vision::ReqwestVisionClient;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -51,64 +95,301 @@ pub fn build_app_with_gateway_and_options(
     raw_output: Option<RawOutput>,
     options: AppOptions,
 ) -> (axum::Router, Arc<Gateway>) {
+    let (app, gateway) = build_app_generation(config, raw_output, options, None);
+    if options.with_debug_ui && tokio::runtime::Handle::try_current().is_ok() {
+        gateway.spawn_provider_health_publisher();
+        crate::metrics::spawn_snapshot_task(
+            gateway.metrics().clone(),
+            gateway.flow_store().clone(),
+            gateway.provider_health_publisher(),
+            gateway.monitor_hub(),
+        );
+    }
+    (app, gateway)
+}
+
+pub(crate) fn build_app_generation(
+    config: Config,
+    raw_output: Option<RawOutput>,
+    options: AppOptions,
+    previous: Option<&Gateway>,
+) -> (axum::Router, Arc<Gateway>) {
     let http_client = reqwest::Client::builder()
         .tcp_nodelay(true)
         .connect_timeout(Duration::from_secs(config.connect_timeout_secs))
         .build()
         .expect("reqwest client");
     let replay_store = ReplayStore::new(config.max_replay_entries);
-    let monitor = if options.with_debug_ui {
+    let monitor = if let Some(previous) = previous {
+        previous.monitor_hub()
+    } else if options.with_debug_ui {
         MonitorHub::new(512)
     } else {
         MonitorHub::disabled()
     };
-    let primary_upstream = ReqwestUpstreamClient::new(
-        http_client.clone(),
-        config.upstream_base_url.clone(),
-        config.upstream_api_key.clone(),
-        config.upstream_request_log_path.clone(),
-        config.flatten_content,
-    );
-    let upstream: Arc<dyn crate::upstream::UpstreamClient> = if config.fallback_upstreams.is_empty()
-    {
-        Arc::new(primary_upstream)
+    // D1 dashboard FlowStore: enabled only when the debug UI is on, mirroring the
+    // monitor's zero-overhead `disabled()` split.
+    let flow_store = if let Some(previous) = previous {
+        previous.flow_store().clone()
+    } else if options.with_debug_ui {
+        crate::dashboard_flow::DashboardFlowStore::new()
     } else {
-        let mut providers = vec![FailoverUpstreamProvider::new(
-            "primary",
-            primary_upstream,
-            None,
-            serde_json::Map::new(),
-        )];
-        providers.extend(config.fallback_upstreams.iter().map(|provider| {
-            FailoverUpstreamProvider::new(
-                provider.name.clone(),
-                ReqwestUpstreamClient::new(
-                    http_client.clone(),
+        crate::dashboard_flow::DashboardFlowStore::disabled()
+    };
+    // D5 MetricsLayer: enabled only when the debug UI is on (same zero-overhead
+    // `disabled()` split). The app owner starts the coordinated snapshot task
+    // under the same gate, so production runs no ring/histogram/snapshot work.
+    let metrics = if let Some(previous) = previous {
+        previous.metrics().clone()
+    } else if options.with_debug_ui {
+        crate::metrics::MetricsLayer::new()
+    } else {
+        crate::metrics::MetricsLayer::disabled()
+    };
+    // F1 (Topic F) durable per-turn capture: opt-in, config-only gate --
+    // constructed regardless of `--with-debug-ui` (works even when the debug
+    // UI/dashboard is off). `disabled()` is a zero-op sink (no thread, no
+    // alloc, no fs) when `turn_capture_dir` is unset.
+    let turn_capture = match (previous, config.turn_capture_dir.clone()) {
+        (Some(previous), dir) if previous.config().turn_capture_dir == dir => {
+            previous.turn_capture().clone()
+        }
+        (_, Some(dir)) => crate::turn_capture::TurnCapture::enabled(dir),
+        (_, None) => crate::turn_capture::TurnCapture::disabled(),
+    };
+    // Routing mode is engaged by explicit `upstreams` OR ad-hoc `model_routes`
+    // (G7); routes alone are enough to switch the gateway into the routing
+    // client so route-name/glob matching applies.
+    let routing_mode = !config.upstreams.is_empty() || !config.model_routes.is_empty();
+    // Per-backend-model finalization policies (effort map, `template_family`
+    // override, `upstream_chat_kwargs`), shared (cheap clone) across all leaf
+    // clients so each resolves against the FINAL provider model (T1). Built once
+    // from config; the leaf (`finalize_request_for_backend`) looks up the policy
+    // for the model it actually POSTs to. Copy the scalar config knobs out so
+    // the builder closure doesn't borrow `config` (moved into the Gateway below).
+    let finalization_policies = crate::upstream::BackendFinalizationPolicies::from_config(&config);
+    let flatten_content = config.flatten_content;
+    let min_completion_tokens = config.min_completion_tokens;
+    let max_sse_frame_bytes = config.max_sse_frame_bytes;
+    let make_upstream_client =
+        |base_url: url::Url, api_key: Option<String>, log_path: Option<std::path::PathBuf>| {
+            ReqwestUpstreamClient::with_options(
+                http_client.clone(),
+                base_url,
+                api_key,
+                log_path,
+                flatten_content,
+                min_completion_tokens,
+                max_sse_frame_bytes,
+            )
+            .with_finalization_policies(finalization_policies.clone())
+            // D2: every leaf shares the dashboard FlowStore handle (a cheap `Clone`
+            // of the inner `Arc<Mutex>`; `disabled()` no-ops when the debug UI is
+            // off) so the single point that sees the on-wire body can capture it.
+            .with_flow_store(flow_store.clone())
+        };
+    let upstream: Arc<dyn crate::upstream::UpstreamClient> = if routing_mode {
+        let providers = config
+            .upstreams
+            .iter()
+            .map(|provider| {
+                let primary_client = make_upstream_client(
                     provider.upstream_base_url.clone(),
                     provider.upstream_api_key.clone(),
                     provider.upstream_request_log_path.clone(),
-                    config.flatten_content,
-                ),
-                provider.upstream_model.clone(),
-                provider.upstream_chat_kwargs.clone(),
-            )
-        }));
-        Arc::new(FailoverUpstreamClient::new(
-            providers,
-            Duration::from_secs(config.upstream_failure_cooldown_secs),
-        ))
+                );
+                let fallback_providers = provider
+                    .fallback_upstreams
+                    .iter()
+                    .filter(|_| !config.strict_routing)
+                    .map(|fallback| {
+                        FailoverUpstreamProvider::new(
+                            fallback.name.clone(),
+                            make_upstream_client(
+                                fallback.upstream_base_url.clone(),
+                                fallback.upstream_api_key.clone(),
+                                fallback.upstream_request_log_path.clone(),
+                            ),
+                            fallback.upstream_model.clone(),
+                            fallback.exposed_model.clone(),
+                            fallback.upstream_chat_kwargs.clone(),
+                        )
+                    })
+                    .collect();
+                RoutingUpstreamProvider::new(
+                    provider.name.clone(),
+                    primary_client,
+                    provider.upstream_model.clone(),
+                    provider.upstream_chat_kwargs.clone(),
+                    fallback_providers,
+                    Duration::from_secs(config.upstream_failure_cooldown_secs),
+                )
+                .with_load_balance_group(provider.load_balance_group.clone())
+            })
+            .collect();
+        // Build a synthetic provider + spec per ad-hoc route (G7). Each route is
+        // a single-upstream client keyed by request-model name/glob; the glob
+        // matcher was compiled at config time.
+        let cooldown = Duration::from_secs(config.upstream_failure_cooldown_secs);
+        let mut route_providers = Vec::with_capacity(config.model_routes.len());
+        let mut route_specs = Vec::with_capacity(config.model_routes.len());
+        for (index, route) in config.model_routes.iter().enumerate() {
+            let client = make_upstream_client(
+                route.upstream_base_url.clone(),
+                config.upstream_api_key.clone(),
+                config.upstream_request_log_path.clone(),
+            );
+            route_providers.push(RouteUpstreamProvider::new(
+                format!("route-{}", route.name),
+                client,
+                cooldown,
+            ));
+            route_specs.push(ModelRouteSpec::new(
+                route.name.clone(),
+                route.glob.clone(),
+                index,
+                route.upstream_model.clone(),
+            ));
+        }
+        Arc::new(
+            RoutingUpstreamClient::with_routes(providers, route_providers, route_specs)
+                .with_strict_routing(config.strict_routing),
+        )
+    } else {
+        let primary_upstream = make_upstream_client(
+            config.upstream_base_url.clone(),
+            config.upstream_api_key.clone(),
+            config.upstream_request_log_path.clone(),
+        );
+        if config.strict_routing || config.fallback_upstreams.is_empty() {
+            // D2: the BARE leaf is the engine's upstream directly — no routing/
+            // failover layer owns the `provider` serving field, so mark this leaf to
+            // synthesize `provider = "primary"`.
+            Arc::new(primary_upstream.into_bare_primary())
+        } else {
+            let mut providers = vec![FailoverUpstreamProvider::new(
+                "primary",
+                primary_upstream,
+                None,
+                None,
+                serde_json::Map::new(),
+            )];
+            providers.extend(config.fallback_upstreams.iter().map(|provider| {
+                FailoverUpstreamProvider::new(
+                    provider.name.clone(),
+                    make_upstream_client(
+                        provider.upstream_base_url.clone(),
+                        provider.upstream_api_key.clone(),
+                        provider.upstream_request_log_path.clone(),
+                    ),
+                    provider.upstream_model.clone(),
+                    provider.exposed_model.clone(),
+                    provider.upstream_chat_kwargs.clone(),
+                )
+            }));
+            Arc::new(FailoverUpstreamClient::new(
+                providers,
+                Duration::from_secs(config.upstream_failure_cooldown_secs),
+            ))
+        }
     };
-    let search = Arc::new(BraveSearchClient::new(http_client, config.clone()));
-    let gateway = Arc::new(Gateway::new(
+    let search = Arc::new(BraveSearchClient::new(http_client.clone(), config.clone()));
+    // G4 image agent: a vision client + a shared per-session image cache. The
+    // cache is constructed once and shared so the strip seam (in
+    // `stream_responses`) and the executor (`run_image_analysis`) see the same
+    // store. Construction is unconditional and cheap; gating happens per-turn.
+    let vision: Arc<dyn crate::vision::VisionClient> =
+        Arc::new(ReqwestVisionClient::new(http_client, &config));
+    let image_cache = Arc::new(ImageCache::from_config(&config));
+
+    // D7 dashboard/`/debug` auth, built from the ENVIRONMENT (never from the
+    // persisted `Config`). Only constructed when the debug UI is enabled. The
+    // env snapshot + bind address also drive the route-registration decision:
+    // a non-loopback bind without a token + validated https origin REFUSES to
+    // register the protected routes (logged), unless `ALLOW_INSECURE=1`.
+    let bind_addr = config.bind_addr;
+    let (dashboard_auth, register_protected_routes) = if let Some(previous) = previous {
+        let auth = previous.dashboard_auth();
+        let registered = auth.is_some();
+        (auth, registered)
+    } else if options.with_debug_ui {
+        build_dashboard_auth(bind_addr)
+    } else {
+        (None, false)
+    };
+
+    let gateway = Gateway::new(
         config,
         replay_store,
         upstream,
         search,
+        vision,
+        image_cache,
         monitor,
         raw_output,
-    ));
-    let app = build_router(Arc::clone(&gateway), options.into());
+        flow_store,
+    )
+    .with_dashboard_auth(dashboard_auth)
+    .with_metrics(metrics)
+    .with_turn_capture(turn_capture);
+    let gateway = Arc::new(match previous {
+        Some(previous) => gateway.with_runtime_state_from(previous),
+        None => gateway,
+    });
+    let router_options = RouterOptions {
+        with_debug_ui: options.with_debug_ui,
+        register_protected_routes,
+    };
+    let app = build_router(Arc::clone(&gateway), router_options);
     (app, gateway)
+}
+
+/// Build the D7 dashboard auth context + the route-registration decision for a
+/// server binding to `bind_addr`, reading secrets from the process environment.
+/// Returns `(Some(auth), true)` when the protected routes may register,
+/// `(None, false)` when the startup decision refuses them (logged) or the auth
+/// context fails to build (e.g. a malformed secret — logged). Warnings (a
+/// tokenless loopback dev server, an auto-generated key, an insecure override)
+/// are logged here so a running process is auditable.
+fn build_dashboard_auth(
+    bind_addr: std::net::SocketAddr,
+) -> (Option<Arc<crate::dashboard_auth::DashboardAuth>>, bool) {
+    use crate::dashboard_auth::DashboardEnv;
+    use crate::dashboard_auth::RouteDecision;
+    use crate::dashboard_auth::startup_route_decision;
+
+    let env = DashboardEnv::from_process_env();
+    let decision = startup_route_decision(bind_addr, &env);
+    match decision {
+        RouteDecision::Refuse(refusal) => {
+            tracing::warn!(
+                "dashboard/debug routes NOT registered: {} (set the required env vars, or \
+                 LLMCONDUIT_ALLOW_INSECURE_DASHBOARD=1 to override)",
+                refusal.reason()
+            );
+            (None, false)
+        }
+        RouteDecision::Register { warnings } => {
+            for warning in &warnings {
+                tracing::warn!("dashboard auth: {warning}");
+            }
+            match crate::dashboard_auth::DashboardAuth::from_env(bind_addr, &env) {
+                Ok(build) => {
+                    for warning in &build.warnings {
+                        tracing::warn!("dashboard auth: {warning}");
+                    }
+                    (Some(build.auth), true)
+                }
+                Err(err) => {
+                    tracing::error!(
+                        "dashboard/debug routes NOT registered: failed to build auth context: \
+                         {err}"
+                    );
+                    (None, false)
+                }
+            }
+        }
+    }
 }
 
 pub fn build_app_from_gateway(gateway: Arc<Gateway>) -> axum::Router {
@@ -129,8 +410,13 @@ pub struct AppOptions {
 
 impl From<AppOptions> for RouterOptions {
     fn from(options: AppOptions) -> Self {
+        // The `build_app_from_gateway*` path (tests, embedders) has no bind
+        // address / env snapshot to run the D7 startup decision against, so it
+        // does NOT register the protected routes — `build_app_with_gateway_and_options`
+        // is the path that computes the decision and attaches the auth context.
         Self {
             with_debug_ui: options.with_debug_ui,
+            register_protected_routes: false,
         }
     }
 }

@@ -1,3 +1,4 @@
+use crate::config::{Action, RolesConfig, When};
 use crate::error::AppError;
 use crate::error::AppResult;
 use crate::models::chat::ChatFunctionCall;
@@ -15,6 +16,7 @@ use crate::models::responses::ToolSpec;
 use serde_json::Map;
 use serde_json::Value;
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -29,6 +31,11 @@ pub enum ToolKind {
     LocalShell,
     ToolSearch,
     WebSearch,
+    /// G4 server-side image analysis (`analyzeImage`). Registered ONLY when the
+    /// image agent is active for the turn (see `lower_request`'s
+    /// `image_agent_active`), so a client-supplied `analyzeImage` tool on a
+    /// non-image turn still classifies as a normal client `Function`.
+    ImageAnalysis,
 }
 
 #[derive(Debug, Clone)]
@@ -40,6 +47,15 @@ impl ToolRegistry {
     pub fn get(&self, name: &str) -> Option<&ToolKind> {
         self.by_name.get(name)
     }
+}
+
+/// Upstream chat function name for a tool declared inside a Responses
+/// `namespace`. Chat Completions has one flat function-name space, so two
+/// namespaces that each declare the same child name (two MCP connectors with a
+/// `_create_file` tool) stay distinct only when the namespace is part of the
+/// name.
+fn namespaced_tool_name(namespace: &str, name: &str) -> String {
+    format!("{namespace}__{name}")
 }
 
 #[cfg(test)]
@@ -96,8 +112,35 @@ pub fn lower_request(
     request: &ResponsesRequest,
     baseline_messages: Vec<ChatMessage>,
 ) -> AppResult<LoweredTurn> {
+    lower_request_with_image_agent_and_roles(request, baseline_messages, false, None)
+}
+
+/// Like [`lower_request`], but `image_agent_active` decides whether an
+/// `analyzeImage` tool classifies as the server-side [`ToolKind::ImageAnalysis`]
+/// (true, the gateway runs it) or a plain client `Function` (false). The engine
+/// passes `true` only on turns where G4 gating activated the image agent, so a
+/// caller that happens to define its own `analyzeImage` tool on a text turn is
+/// unaffected.
+pub fn lower_request_with_image_agent(
+    request: &ResponsesRequest,
+    baseline_messages: Vec<ChatMessage>,
+    image_agent_active: bool,
+) -> AppResult<LoweredTurn> {
+    lower_request_with_image_agent_and_roles(request, baseline_messages, image_agent_active, None)
+}
+
+/// Lower a turn while applying an optional model-profile role policy. Role
+/// rules apply only to the new tail, never replayed baseline messages, so tags
+/// and rewrites are not applied twice on follow-up turns.
+pub fn lower_request_with_image_agent_and_roles(
+    request: &ResponsesRequest,
+    baseline_messages: Vec<ChatMessage>,
+    image_agent_active: bool,
+    roles: Option<&RolesConfig>,
+) -> AppResult<LoweredTurn> {
     validate_request(request)?;
     let mut messages = baseline_messages;
+    let baseline_len = messages.len();
     if messages.is_empty() && !request.instructions.is_empty() {
         messages.push(ChatMessage {
             role: "system".to_string(),
@@ -110,13 +153,31 @@ pub fn lower_request(
         });
     }
     let tools = lower_tools(&request.tools)?;
-    let registry = build_tool_registry(&request.tools)?;
+    let registry = build_tool_registry(&request.tools, image_agent_active)?;
     let mut pending_reasoning: Option<PendingReasoning> = None;
     for item in &request.input {
+        let ends_assistant_turn = match item {
+            ResponseItem::Message { role, .. } => role != "assistant",
+            ResponseItem::FunctionCallOutput { .. }
+            | ResponseItem::CustomToolCallOutput { .. }
+            | ResponseItem::ToolSearchOutput { .. } => true,
+            _ => false,
+        };
+        if ends_assistant_turn {
+            flush_pending_reasoning(&mut messages, &mut pending_reasoning);
+        }
         match item {
             ResponseItem::Message { role, content, .. } => {
-                let text = message_content_to_chat_value(content)?;
-                let normalized_role = normalize_chat_role(role);
+                let text = if role == "assistant" && content.is_empty() {
+                    None
+                } else {
+                    Some(message_content_to_chat_value(content)?)
+                };
+                let normalized_role = if roles.is_some() {
+                    role.to_string()
+                } else {
+                    normalize_chat_role(role)
+                };
                 let (reasoning_content, thinking) = if normalized_role == "assistant" {
                     pending_reasoning
                         .take()
@@ -127,7 +188,7 @@ pub fn lower_request(
                 };
                 messages.push(ChatMessage {
                     role: normalized_role,
-                    content: Some(text),
+                    content: text,
                     tool_call_id: None,
                     name: None,
                     reasoning_content,
@@ -154,13 +215,17 @@ pub fn lower_request(
             }
             ResponseItem::FunctionCall {
                 name,
+                namespace,
                 arguments,
                 call_id,
                 ..
             } => append_tool_call(
                 &mut messages,
                 call_id.clone(),
-                name.clone(),
+                match namespace {
+                    Some(namespace) => namespaced_tool_name(namespace, name),
+                    None => name.clone(),
+                },
                 parse_json_string(arguments)?,
                 pending_reasoning.take(),
             ),
@@ -283,19 +348,16 @@ pub fn lower_request(
             ResponseItem::ImageGenerationCall { .. } => {}
         }
     }
-    if let Some(reasoning) = pending_reasoning.take() {
-        let (reasoning_content, thinking) = reasoning.into_chat_parts();
-        messages.push(ChatMessage {
-            role: "assistant".to_string(),
-            content: None,
-            tool_call_id: None,
-            name: None,
-            reasoning_content,
-            thinking,
-            tool_calls: None,
-        });
+    flush_pending_reasoning(&mut messages, &mut pending_reasoning);
+    if roles.is_some() {
+        let mut new_messages = messages.split_off(baseline_len);
+        apply_role_rules(&mut new_messages, roles)?;
+        messages.append(&mut new_messages);
+    } else {
+        // Preserve the fork's historical compatibility behavior unless a
+        // profile explicitly opts into the more general role-policy system.
+        hoist_system_messages(&mut messages);
     }
-    hoist_system_messages(&mut messages);
     let response_format = request
         .text
         .as_ref()
@@ -327,6 +389,209 @@ pub fn lower_request(
     })
 }
 
+pub(crate) fn apply_role_rules(
+    messages: &mut Vec<ChatMessage>,
+    roles: Option<&RolesConfig>,
+) -> AppResult<()> {
+    // Two decoupled concerns: (1) per-message role rewrite + tag wrap, which is
+    // NOT idempotent (`wrap_role_tag` double-wraps) and so runs exactly once per
+    // message; (2) adjacency merge, which IS idempotent and may re-run before
+    // any upstream send. Keeping them separate lets the engine re-normalize
+    // adjacency after injecting repair-round messages without re-wrapping tags.
+    assign_roles(messages, roles)?;
+    merge_adjacent_if_configured(messages, roles);
+    Ok(())
+}
+
+/// Per-message role rewrite + tag wrap (the non-idempotent half of the role
+/// policy). Runs once per message; `When::Leading`/`Inline` key off the
+/// message's index within `messages` (`0` == leading, `> 0` == inline).
+fn assign_roles(messages: &mut Vec<ChatMessage>, roles: Option<&RolesConfig>) -> AppResult<()> {
+    let Some(roles) = roles else {
+        return Ok(());
+    };
+    let mut out = Vec::with_capacity(messages.len());
+    for (index, mut message) in messages.drain(..).enumerate() {
+        let Some(rules) = roles.rules_for(&message.role) else {
+            return Err(AppError::bad_request(format!(
+                "role \"{}\" is not permitted by the model profile roles config",
+                message.role
+            )));
+        };
+        let Some(rule) = rules.iter().find(|rule| match rule.when {
+            None | Some(When::Always) => true,
+            Some(When::Leading) => index == 0,
+            Some(When::Inline) => index > 0,
+        }) else {
+            return Err(AppError::bad_request(format!(
+                "role \"{}\" at index {} matches no rule in the model profile roles config",
+                message.role, index
+            )));
+        };
+        match rule.action {
+            Action::Reject => {
+                return Err(AppError::bad_request(format!(
+                    "role \"{}\" is rejected by the model profile roles config",
+                    message.role
+                )));
+            }
+            Action::Drop => continue,
+            Action::Accept => {
+                wrap_role_tag(&mut message, &rule.tag, &rule.tag_attributes);
+                out.push(message);
+            }
+            Action::Rewrite => {
+                if let Some(target) = &rule.target_role {
+                    message.role.clone_from(target);
+                }
+                wrap_role_tag(&mut message, &rule.tag, &rule.tag_attributes);
+                out.push(message);
+            }
+        }
+    }
+    *messages = out;
+    Ok(())
+}
+
+/// Collapse adjacent same-role runs for the configured roles. IDEMPOTENT (a
+/// collapsed run is a lone message that re-collapses to itself; `\n\n` joins do
+/// not accumulate), so it is safe to re-run before every upstream send. Only
+/// content-only roles may be merged (enforced by `RolesConfig::validate`) since
+/// the merge discards non-content fields (tool_call_id/tool_calls/reasoning).
+pub(crate) fn merge_adjacent_if_configured(
+    messages: &mut Vec<ChatMessage>,
+    roles: Option<&RolesConfig>,
+) {
+    let Some(roles) = roles else {
+        return;
+    };
+    if !roles.merge_adjacent.is_empty() {
+        merge_adjacent_role_runs(messages, &roles.merge_adjacent);
+    }
+}
+
+/// Shape ONE message being appended at the TAIL of an already-lowered chat
+/// history. It is always "inline" (never index `0`/leading), so an engine-side
+/// repair injection honors the SAME profile role mapping + tag wrap as the main
+/// lowering pass would have applied to an interleaved message of that role
+/// (e.g. an inline `system` note is rewritten to `developer`). Returns
+/// `Ok(None)` when the profile drops the role. Adjacency cleanup is left to a
+/// subsequent `merge_adjacent_if_configured` pass — this shapes one message.
+pub(crate) fn shape_tail_message(
+    mut message: ChatMessage,
+    roles: Option<&RolesConfig>,
+) -> AppResult<Option<ChatMessage>> {
+    let Some(roles) = roles else {
+        return Ok(Some(message));
+    };
+    let Some(rules) = roles.rules_for(&message.role) else {
+        return Err(AppError::bad_request(format!(
+            "role \"{}\" is not permitted by the model profile roles config",
+            message.role
+        )));
+    };
+    // Tail append ⇒ inline position (index > 0); never matches `Leading`.
+    let Some(rule) = rules
+        .iter()
+        .find(|rule| matches!(rule.when, None | Some(When::Always) | Some(When::Inline)))
+    else {
+        return Err(AppError::bad_request(format!(
+            "role \"{}\" (inline) matches no rule in the model profile roles config",
+            message.role
+        )));
+    };
+    match rule.action {
+        Action::Reject => Err(AppError::bad_request(format!(
+            "role \"{}\" is rejected by the model profile roles config",
+            message.role
+        ))),
+        Action::Drop => Ok(None),
+        Action::Accept => {
+            wrap_role_tag(&mut message, &rule.tag, &rule.tag_attributes);
+            Ok(Some(message))
+        }
+        Action::Rewrite => {
+            if let Some(target) = &rule.target_role {
+                message.role.clone_from(target);
+            }
+            wrap_role_tag(&mut message, &rule.tag, &rule.tag_attributes);
+            Ok(Some(message))
+        }
+    }
+}
+
+fn wrap_role_tag(
+    message: &mut ChatMessage,
+    tag: &Option<String>,
+    attributes: &BTreeMap<String, String>,
+) {
+    let Some(tag) = tag else {
+        return;
+    };
+    let Some(content) = message.content.take() else {
+        return;
+    };
+    let text = match content {
+        Value::String(text) => text,
+        other => other.to_string(),
+    };
+    let mut open = format!("<{tag}");
+    for (key, value) in attributes {
+        open.push(' ');
+        open.push_str(key);
+        open.push_str("=\"");
+        for ch in value.chars() {
+            match ch {
+                '&' => open.push_str("&amp;"),
+                '"' => open.push_str("&quot;"),
+                '<' => open.push_str("&lt;"),
+                _ => open.push(ch),
+            }
+        }
+        open.push('"');
+    }
+    open.push('>');
+    message.content = Some(Value::String(format!("{open}{text}</{tag}>")));
+}
+
+fn merge_adjacent_role_runs(messages: &mut Vec<ChatMessage>, roles: &[String]) {
+    let mut out = Vec::with_capacity(messages.len());
+    let mut index = 0;
+    while index < messages.len() {
+        let role = messages[index].role.clone();
+        if !roles.contains(&role) {
+            out.push(messages[index].clone());
+            index += 1;
+            continue;
+        }
+        let mut parts = Vec::new();
+        while index < messages.len() && messages[index].role == role {
+            if let Some(content) = &messages[index].content {
+                let text = match content {
+                    Value::String(text) => text.clone(),
+                    other => other.to_string(),
+                };
+                if !text.is_empty() {
+                    parts.push(text);
+                }
+            }
+            index += 1;
+        }
+        if !parts.is_empty() {
+            out.push(ChatMessage {
+                role,
+                content: Some(Value::String(parts.join("\n\n"))),
+                tool_call_id: None,
+                name: None,
+                reasoning_content: None,
+                thinking: None,
+                tool_calls: None,
+            });
+        }
+    }
+    *messages = out;
+}
+
 fn normalize_chat_role(role: &str) -> String {
     match role {
         "developer" => "system".to_string(),
@@ -335,20 +600,15 @@ fn normalize_chat_role(role: &str) -> String {
 }
 
 fn normalize_reasoning_effort(effort: Option<&str>) -> AppResult<Option<String>> {
-    match effort.map(str::trim).filter(|value| !value.is_empty()) {
-        None => Ok(None),
-        Some(value) => {
-            let normalized = match value.to_ascii_lowercase().as_str() {
-                "none" => "none",
-                "low" => "low",
-                "medium" | "high" => "high",
-                // Some upstreams validate this field but do not use it.
-                // Clamp unknown values to a supported non-zero effort.
-                _ => "high",
-            };
-            Ok(Some(normalized.to_string()))
-        }
-    }
+    // Carry the RAW canonical level through (trimmed + lowercased) so the upstream
+    // leaf — the single point that knows the FINAL provider model — can apply a
+    // per-model `reasoning_effort_map` (which needs `xhigh`/`max` kept distinct)
+    // or clamp it to a backend's vocabulary. The clamp lives at the leaf
+    // (`upstream::clamp_reasoning_effort`), not here.
+    Ok(effort
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| value.to_ascii_lowercase()))
 }
 
 fn hoist_system_messages(messages: &mut Vec<ChatMessage>) {
@@ -444,7 +704,6 @@ fn validate_request(request: &ResponsesRequest) -> AppResult<()> {
 
 fn lower_tools(specs: &[ToolSpec]) -> AppResult<Vec<ChatTool>> {
     let mut tools = Vec::new();
-    let mut seen_names = HashMap::new();
     for spec in specs {
         let lowered_tools = match spec {
             ToolSpec::Function {
@@ -462,6 +721,7 @@ fn lower_tools(specs: &[ToolSpec]) -> AppResult<Vec<ChatTool>> {
                 },
             }],
             ToolSpec::Namespace {
+                name: namespace,
                 tools: namespace_tools,
                 ..
             } => namespace_tools
@@ -475,7 +735,7 @@ fn lower_tools(specs: &[ToolSpec]) -> AppResult<Vec<ChatTool>> {
                     } => ChatTool {
                         kind: "function".to_string(),
                         function: ChatToolDefinition {
-                            name: name.clone(),
+                            name: namespaced_tool_name(namespace, name),
                             description: description.clone(),
                             parameters: Some(parameters.clone()),
                             strict: *strict,
@@ -560,24 +820,29 @@ fn lower_tools(specs: &[ToolSpec]) -> AppResult<Vec<ChatTool>> {
             }],
             ToolSpec::ImageGeneration { .. } => Vec::new(),
         };
-        for tool in lowered_tools {
-            let name = tool.function.name.clone();
-            if seen_names.insert(name.clone(), ()).is_some() {
-                return Err(AppError::bad_request(format!(
-                    "duplicate tool name is not supported: {name}"
-                )));
-            }
-            tools.push(tool);
-        }
+        // Duplicate-tool-name rejection lives solely in `build_tool_registry`
+        // (case-insensitive), which `lower_request` always calls on the same
+        // tool slice. `lower_tools` only builds and sorts the chat tools.
+        tools.extend(lowered_tools);
     }
     tools.sort_by(|a, b| a.function.name.cmp(&b.function.name));
     Ok(tools)
 }
 
-fn build_tool_registry(specs: &[ToolSpec]) -> AppResult<ToolRegistry> {
+fn build_tool_registry(specs: &[ToolSpec], image_agent_active: bool) -> AppResult<ToolRegistry> {
     let mut by_name = HashMap::new();
     for spec in specs {
         let lowered_kinds: Vec<(String, ToolKind)> = match spec {
+            // G4: on an active image-agent turn, classify the injected (or
+            // caller-supplied) `analyzeImage` function as the server-side
+            // ImageAnalysis tool so the engine runs it instead of handing it to
+            // the client. On a non-image turn it stays a normal client Function.
+            ToolSpec::Function { name, .. }
+                if image_agent_active
+                    && name.eq_ignore_ascii_case(crate::vision::ANALYZE_IMAGE_TOOL_NAME) =>
+            {
+                vec![(name.clone(), ToolKind::ImageAnalysis)]
+            }
             ToolSpec::Function { name, .. } => vec![(
                 name.clone(),
                 ToolKind::Function {
@@ -593,7 +858,7 @@ fn build_tool_registry(specs: &[ToolSpec]) -> AppResult<ToolRegistry> {
                 .iter()
                 .map(|tool| match tool {
                     NamespaceToolSpec::Function { name, .. } => (
-                        name.clone(),
+                        namespaced_tool_name(namespace, name),
                         ToolKind::Function {
                             public_name: name.clone(),
                             namespace: Some(namespace.clone()),
@@ -626,6 +891,24 @@ fn build_tool_registry(specs: &[ToolSpec]) -> AppResult<ToolRegistry> {
     Ok(ToolRegistry { by_name })
 }
 
+fn flush_pending_reasoning(
+    messages: &mut Vec<ChatMessage>,
+    pending_reasoning: &mut Option<PendingReasoning>,
+) {
+    if let Some(reasoning) = pending_reasoning.take() {
+        let (reasoning_content, thinking) = reasoning.into_chat_parts();
+        messages.push(ChatMessage {
+            role: "assistant".to_string(),
+            content: None,
+            tool_call_id: None,
+            name: None,
+            reasoning_content,
+            thinking,
+            tool_calls: None,
+        });
+    }
+}
+
 fn append_tool_call(
     messages: &mut Vec<ChatMessage>,
     call_id: String,
@@ -635,7 +918,7 @@ fn append_tool_call(
 ) {
     if let Some(last) = messages.last_mut()
         && last.role == "assistant"
-        && (last.tool_calls.is_some() || last.content.is_none())
+        && pending_reasoning.is_none()
     {
         let index = last.tool_calls.as_ref().map(|v| v.len()).unwrap_or(0);
         let tool_call = ChatToolCall {
@@ -651,13 +934,6 @@ fn append_tool_call(
             existing.push(tool_call);
         } else {
             last.tool_calls = Some(vec![tool_call]);
-        }
-        if let Some(reasoning) = pending_reasoning
-            && last.reasoning_content.is_none()
-        {
-            let (reasoning_content, thinking) = reasoning.into_chat_parts();
-            last.reasoning_content = reasoning_content;
-            last.thinking = thinking;
         }
         return;
     }
@@ -717,42 +993,46 @@ fn web_search_arguments(action: &Option<crate::models::responses::WebSearchActio
 fn web_search_placeholder_result(
     action: &Option<crate::models::responses::WebSearchAction>,
 ) -> String {
-    match action {
-        Some(crate::models::responses::WebSearchAction::Search { query, queries }) => {
-            let query = query
-                .clone()
-                .or_else(|| queries.as_ref().and_then(|queries| queries.first().cloned()));
-            match query {
-                Some(query) => format!(
-                    "Previous web_search completed in an earlier turn, but the original tool result is unavailable because replay state was missing. Query: {query}"
-                ),
-                None => "Previous web_search completed in an earlier turn, but the original tool result is unavailable because replay state was missing.".to_string(),
+    use crate::models::responses::WebSearchAction;
+
+    // One base sentence, differing only by an optional action label, plus the
+    // optional fields present for this action, in field order.
+    let (action_label, fragments): (&str, Vec<String>) = match action {
+        Some(WebSearchAction::Search { query, queries }) => {
+            let query = query.clone().or_else(|| {
+                queries
+                    .as_ref()
+                    .and_then(|queries| queries.first().cloned())
+            });
+            (
+                "",
+                query.into_iter().map(|q| format!("Query: {q}")).collect(),
+            )
+        }
+        Some(WebSearchAction::OpenPage { url }) => (
+            " open_page",
+            url.iter().map(|u| format!("URL: {u}")).collect(),
+        ),
+        Some(WebSearchAction::FindInPage { url, pattern }) => {
+            let mut fragments = Vec::new();
+            if let Some(url) = url {
+                fragments.push(format!("URL: {url}"));
             }
-        }
-        Some(crate::models::responses::WebSearchAction::OpenPage { url }) => match url {
-            Some(url) => format!(
-                "Previous web_search open_page completed in an earlier turn, but the original tool result is unavailable because replay state was missing. URL: {url}"
-            ),
-            None => "Previous web_search open_page completed in an earlier turn, but the original tool result is unavailable because replay state was missing.".to_string(),
-        },
-        Some(crate::models::responses::WebSearchAction::FindInPage { url, pattern }) => {
-            match (url, pattern) {
-                (Some(url), Some(pattern)) => format!(
-                    "Previous web_search find_in_page completed in an earlier turn, but the original tool result is unavailable because replay state was missing. URL: {url}. Pattern: {pattern}"
-                ),
-                (Some(url), None) => format!(
-                    "Previous web_search find_in_page completed in an earlier turn, but the original tool result is unavailable because replay state was missing. URL: {url}"
-                ),
-                (None, Some(pattern)) => format!(
-                    "Previous web_search find_in_page completed in an earlier turn, but the original tool result is unavailable because replay state was missing. Pattern: {pattern}"
-                ),
-                (None, None) => "Previous web_search find_in_page completed in an earlier turn, but the original tool result is unavailable because replay state was missing.".to_string(),
+            if let Some(pattern) = pattern {
+                fragments.push(format!("Pattern: {pattern}"));
             }
+            (" find_in_page", fragments)
         }
-        Some(crate::models::responses::WebSearchAction::Other) | None => {
-            "Previous web_search completed in an earlier turn, but the original tool result is unavailable because replay state was missing.".to_string()
-        }
+        Some(WebSearchAction::Other) | None => ("", Vec::new()),
+    };
+
+    let mut result = format!(
+        "Previous web_search{action_label} completed in an earlier turn, but the original tool result is unavailable because replay state was missing."
+    );
+    if !fragments.is_empty() {
+        result.push_str(&format!(" {}", fragments.join(". ")));
     }
+    result
 }
 
 fn reasoning_item_text(
@@ -897,8 +1177,9 @@ mod tests {
             input: vec![],
             tools: vec![],
             tool_choice: serde_json::Value::String("auto".to_string()),
-            parallel_tool_calls: false,
+            parallel_tool_calls: Some(false),
             reasoning: None,
+            thinking: None,
             store: false,
             stream: true,
             include: vec![],
@@ -1043,56 +1324,210 @@ mod tests {
     }
 
     #[test]
-    fn normalizes_medium_reasoning_effort_for_upstream() {
-        let mut req = base_test_request();
-        req.reasoning = Some(ReasoningRequest {
-            effort: Some("medium".to_string()),
-            summary: None,
-        });
-
-        let result = lower_request(&req, vec![]).expect("lower_request");
-        assert_eq!(result.reasoning_effort.as_deref(), Some("high"));
+    fn lowers_reasoning_effort_raw_for_the_leaf() {
+        // Lowering passes the canonical level through RAW (no clamp); the leaf
+        // clamps or maps it. xhigh/max stay distinct here.
+        for raw in ["none", "low", "medium", "high", "xhigh", "max"] {
+            let mut req = base_test_request();
+            req.reasoning = Some(ReasoningRequest {
+                effort: Some(raw.to_string()),
+                summary: None,
+            });
+            let result = lower_request(&req, vec![]).expect("lower_request");
+            assert_eq!(
+                result.reasoning_effort.as_deref(),
+                Some(raw),
+                "{raw} must pass through raw"
+            );
+        }
     }
 
     #[test]
-    fn clamps_invalid_reasoning_effort_for_upstream() {
+    fn lowers_reasoning_effort_trimmed_and_lowercased() {
         let mut req = base_test_request();
         req.reasoning = Some(ReasoningRequest {
-            effort: Some("max".to_string()),
+            effort: Some("  XHigh  ".to_string()),
             summary: None,
         });
-
         let result = lower_request(&req, vec![]).expect("lower_request");
-        assert_eq!(result.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(result.reasoning_effort.as_deref(), Some("xhigh"));
     }
 
     #[test]
-    fn clamps_xhigh_reasoning_effort_for_upstream() {
-        let mut req = base_test_request();
-        req.reasoning = Some(ReasoningRequest {
-            effort: Some("xhigh".to_string()),
-            summary: None,
-        });
+    fn role_rules_shape_only_new_tail_then_merge_adjacent() {
+        let roles: RolesConfig = serde_json::from_value(json!({
+            "merge_adjacent": ["user"],
+            "developer": {
+                "action": "rewrite",
+                "target_role": "user",
+                "tag": "instruction",
+                "tag_attributes": {"priority": "high & urgent"}
+            },
+            "user": {},
+            "*": {"action": "reject"}
+        }))
+        .expect("roles config");
+        let baseline = vec![ChatMessage {
+            role: "developer".to_string(),
+            content: Some(json!("already shaped history")),
+            tool_call_id: None,
+            name: None,
+            reasoning_content: None,
+            thinking: None,
+            tool_calls: None,
+        }];
+        let mut request = base_test_request();
+        request.input = vec![
+            ResponseItem::Message {
+                id: None,
+                role: "developer".to_string(),
+                content: vec![ContentItem::InputText {
+                    text: "new policy".to_string(),
+                }],
+                phase: None,
+            },
+            user_msg("question"),
+        ];
 
-        let result = lower_request(&req, vec![]).expect("lower_request");
-        assert_eq!(result.reasoning_effort.as_deref(), Some("high"));
+        let lowered =
+            lower_request_with_image_agent_and_roles(&request, baseline, false, Some(&roles))
+                .expect("lower request");
+
+        assert_eq!(lowered.messages.len(), 2);
+        assert_eq!(lowered.messages[0].role, "developer");
+        assert_eq!(
+            lowered.messages[0].content,
+            Some(json!("already shaped history")),
+            "replay baseline must not be rewritten or tagged again"
+        );
+        assert_eq!(lowered.messages[1].role, "user");
+        assert_eq!(
+            lowered.messages[1].content.as_ref().and_then(Value::as_str),
+            Some(
+                "<instruction priority=\"high &amp; urgent\">new policy</instruction>\n\nquestion"
+            )
+        );
     }
 
     #[test]
-    fn normalizes_reasoning_effort_case_and_whitespace() {
-        let mut req = base_test_request();
-        req.reasoning = Some(ReasoningRequest {
-            effort: Some("  LoW  ".to_string()),
-            summary: None,
-        });
+    fn merge_adjacent_if_configured_is_idempotent() {
+        let roles: RolesConfig = serde_json::from_value(json!({
+            "merge_adjacent": ["developer"],
+            "developer": {},
+            "user": {},
+        }))
+        .expect("roles");
+        let msg = |role: &str, text: &str| ChatMessage {
+            role: role.to_string(),
+            content: Some(json!(text)),
+            tool_call_id: None,
+            name: None,
+            reasoning_content: None,
+            thinking: None,
+            tool_calls: None,
+        };
+        let mut messages = vec![
+            msg("developer", "A"),
+            msg("developer", "B"),
+            msg("user", "q"),
+        ];
+        merge_adjacent_if_configured(&mut messages, Some(&roles));
+        assert_eq!(messages.len(), 2, "adjacent developer run collapsed to one");
+        assert_eq!(messages[0].role, "developer");
+        assert_eq!(messages[0].content, Some(json!("A\n\nB")));
+        assert_eq!(messages[1].role, "user");
+        // Re-running before the next upstream send changes nothing (no re-join,
+        // no `\n\n` accumulation) — safe to run on every round.
+        merge_adjacent_if_configured(&mut messages, Some(&roles));
+        assert_eq!(messages.len(), 2, "second pass is a no-op");
+        assert_eq!(
+            messages[0].content,
+            Some(json!("A\n\nB")),
+            "no separator accumulation on re-merge"
+        );
+    }
 
-        let result = lower_request(&req, vec![]).expect("lower_request");
-        assert_eq!(result.reasoning_effort.as_deref(), Some("low"));
+    #[test]
+    fn shape_tail_message_rewrites_inline_system_to_developer() {
+        let roles: RolesConfig = serde_json::from_value(json!({
+            "system": [
+                { "when": "leading" },
+                { "when": "inline", "action": "rewrite", "target_role": "developer" }
+            ],
+            "developer": {},
+        }))
+        .expect("roles");
+        let note = ChatMessage {
+            role: "system".to_string(),
+            content: Some(json!("closed tool set note")),
+            tool_call_id: None,
+            name: None,
+            reasoning_content: None,
+            thinking: None,
+            tool_calls: None,
+        };
+        // A tail append is inline (never leading), so the system note rides the
+        // inline rule and is rewritten to developer — mirrors the repair path.
+        let shaped = shape_tail_message(note, Some(&roles))
+            .expect("shape ok")
+            .expect("not dropped");
+        assert_eq!(shaped.role, "developer");
+        assert_eq!(shaped.content, Some(json!("closed tool set note")));
+    }
+
+    #[test]
+    fn shape_tail_message_rewrites_tool_to_user() {
+        // A no-tool-role template profile rewrites `tool` results to `user`. An
+        // internally-injected tool result (repair / server-tool output) must ride
+        // the same rule so it is not sent as a raw `tool` role the profile forbids.
+        let roles: RolesConfig = serde_json::from_value(json!({
+            "merge_adjacent": ["user"],
+            "tool": { "action": "rewrite", "target_role": "user" },
+            "user": {},
+        }))
+        .expect("roles");
+        let result = ChatMessage {
+            role: "tool".to_string(),
+            content: Some(json!("tool_unavailable: Grep")),
+            tool_call_id: Some("call_bad".to_string()),
+            name: None,
+            reasoning_content: None,
+            thinking: None,
+            tool_calls: None,
+        };
+        let shaped = shape_tail_message(result, Some(&roles))
+            .expect("shape ok")
+            .expect("not dropped");
+        assert_eq!(shaped.role, "user");
+        assert_eq!(shaped.content, Some(json!("tool_unavailable: Grep")));
+    }
+
+    #[test]
+    fn shape_tail_message_passthrough_when_no_roles() {
+        let note = ChatMessage {
+            role: "system".to_string(),
+            content: Some(json!("note")),
+            tool_call_id: None,
+            name: None,
+            reasoning_content: None,
+            thinking: None,
+            tool_calls: None,
+        };
+        let shaped = shape_tail_message(note, None)
+            .expect("shape ok")
+            .expect("not dropped");
+        assert_eq!(
+            shaped.role, "system",
+            "no roles config ⇒ legacy passthrough"
+        );
     }
 
     #[test]
     fn duplicate_tool_name_rejected() {
-        let tools = vec![
+        // Rejection is the registry's sole responsibility, reached end-to-end
+        // via `lower_request`. Exact-case duplicate.
+        let mut req = base_test_request();
+        req.tools = vec![
             ToolSpec::Function {
                 name: "echo".to_string(),
                 description: "a".to_string(),
@@ -1106,7 +1541,39 @@ mod tests {
                 parameters: json!({}),
             },
         ];
-        assert!(lower_tools(&tools).is_err());
+        let err = lower_request(&req, vec![]).expect_err("duplicate name must be rejected");
+        assert!(
+            err.to_string()
+                .contains("duplicate tool name is not supported: "),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn duplicate_tool_name_rejected_case_insensitive() {
+        // The surviving (registry) check folds case: `echo` vs `ECHO` collide,
+        // which the removed case-sensitive `lower_tools` map never caught.
+        let mut req = base_test_request();
+        req.tools = vec![
+            ToolSpec::Function {
+                name: "echo".to_string(),
+                description: "a".to_string(),
+                strict: false,
+                parameters: json!({}),
+            },
+            ToolSpec::Function {
+                name: "ECHO".to_string(),
+                description: "b".to_string(),
+                strict: false,
+                parameters: json!({}),
+            },
+        ];
+        let err = lower_request(&req, vec![]).expect_err("case-insensitive duplicate must reject");
+        assert!(
+            err.to_string()
+                .contains("duplicate tool name is not supported: "),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
@@ -1214,6 +1681,84 @@ mod tests {
                 .contains("replay state was missing")
         );
         assert!(web_search_placeholder_result(&None).contains("replay state was missing"));
+    }
+
+    #[test]
+    fn web_search_placeholder_result_byte_exact() {
+        // Full-string equality guards against wording/spacing/punctuation drift.
+        const BASE: &str = "Previous web_search completed in an earlier turn, but the original tool result is unavailable because replay state was missing.";
+
+        // Search: with `query`, with only `queries`, with neither.
+        assert_eq!(
+            web_search_placeholder_result(&Some(WebSearchAction::Search {
+                query: Some("cats".to_string()),
+                queries: Some(vec!["ignored".to_string()]),
+            })),
+            format!("{BASE} Query: cats")
+        );
+        assert_eq!(
+            web_search_placeholder_result(&Some(WebSearchAction::Search {
+                query: None,
+                queries: Some(vec!["dogs".to_string(), "second".to_string()]),
+            })),
+            format!("{BASE} Query: dogs")
+        );
+        assert_eq!(
+            web_search_placeholder_result(&Some(WebSearchAction::Search {
+                query: None,
+                queries: None,
+            })),
+            BASE
+        );
+
+        // OpenPage: with/without url.
+        assert_eq!(
+            web_search_placeholder_result(&Some(WebSearchAction::OpenPage {
+                url: Some("http://x.com".to_string()),
+            })),
+            "Previous web_search open_page completed in an earlier turn, but the original tool result is unavailable because replay state was missing. URL: http://x.com"
+        );
+        assert_eq!(
+            web_search_placeholder_result(&Some(WebSearchAction::OpenPage { url: None })),
+            "Previous web_search open_page completed in an earlier turn, but the original tool result is unavailable because replay state was missing."
+        );
+
+        // FindInPage: url+pattern, url-only, pattern-only, neither.
+        assert_eq!(
+            web_search_placeholder_result(&Some(WebSearchAction::FindInPage {
+                url: Some("http://x.com".to_string()),
+                pattern: Some("foo".to_string()),
+            })),
+            "Previous web_search find_in_page completed in an earlier turn, but the original tool result is unavailable because replay state was missing. URL: http://x.com. Pattern: foo"
+        );
+        assert_eq!(
+            web_search_placeholder_result(&Some(WebSearchAction::FindInPage {
+                url: Some("http://x.com".to_string()),
+                pattern: None,
+            })),
+            "Previous web_search find_in_page completed in an earlier turn, but the original tool result is unavailable because replay state was missing. URL: http://x.com"
+        );
+        assert_eq!(
+            web_search_placeholder_result(&Some(WebSearchAction::FindInPage {
+                url: None,
+                pattern: Some("foo".to_string()),
+            })),
+            "Previous web_search find_in_page completed in an earlier turn, but the original tool result is unavailable because replay state was missing. Pattern: foo"
+        );
+        assert_eq!(
+            web_search_placeholder_result(&Some(WebSearchAction::FindInPage {
+                url: None,
+                pattern: None,
+            })),
+            "Previous web_search find_in_page completed in an earlier turn, but the original tool result is unavailable because replay state was missing."
+        );
+
+        // Other and None: bare base.
+        assert_eq!(
+            web_search_placeholder_result(&Some(WebSearchAction::Other)),
+            BASE
+        );
+        assert_eq!(web_search_placeholder_result(&None), BASE);
     }
 
     #[test]
@@ -1381,7 +1926,7 @@ mod tests {
     }
 
     #[test]
-    fn test_append_tool_call_no_merge_into_content_message() {
+    fn test_append_tool_call_preserves_content_in_same_message() {
         let mut messages = vec![ChatMessage {
             role: "assistant".to_string(),
             content: Some(Value::String("some text".to_string())),
@@ -1398,14 +1943,35 @@ mod tests {
             json!({}),
             None,
         );
-        assert_eq!(messages.len(), 2);
+        assert_eq!(messages.len(), 1);
         assert_eq!(
             messages[0].content,
             Some(Value::String("some text".to_string()))
         );
-        assert!(messages[0].tool_calls.is_none());
-        assert!(messages[1].tool_calls.is_some());
-        assert_eq!(messages[1].tool_calls.as_ref().unwrap()[0].index, Some(0));
+        assert_eq!(messages[0].tool_calls.as_ref().unwrap()[0].index, Some(0));
+    }
+
+    #[test]
+    fn tool_calls_with_intervening_reasoning_keep_both_reasoning_blocks() {
+        let mut messages = Vec::new();
+        for text in ["First analysis", "Second analysis"] {
+            append_tool_call(
+                &mut messages,
+                text.to_string(),
+                "inspect".to_string(),
+                json!({}),
+                Some(PendingReasoning::from_parts(text.to_string(), None)),
+            );
+        }
+        assert_eq!(messages.len(), 2);
+        assert_eq!(
+            messages[0].reasoning_content.as_deref(),
+            Some("First analysis")
+        );
+        assert_eq!(
+            messages[1].reasoning_content.as_deref(),
+            Some("Second analysis")
+        );
     }
 
     // --- M2 test ---

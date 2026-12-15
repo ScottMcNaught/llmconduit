@@ -7,6 +7,7 @@ use crate::models::anthropic::AnthropicRequest;
 use crate::models::anthropic::AnthropicSystemContent;
 use crate::models::anthropic::AnthropicThinking;
 use crate::models::anthropic::AnthropicTool;
+use crate::models::anthropic::SYNTHETIC_SIGNATURE_PREFIX;
 use crate::models::responses::ContentItem;
 use crate::models::responses::ReasoningContentItem;
 use crate::models::responses::ReasoningRequest;
@@ -30,16 +31,19 @@ pub fn convert_request(request: AnthropicRequest) -> AppResult<ResponsesRequest>
     let instructions = extract_system_text(&request.system);
     let input = convert_messages(&request.messages)?;
     let tools = convert_tools(&request.tools);
-    let (reasoning, mut extra_body) = convert_thinking(&request.thinking);
-    if let Some(stop_sequences) = request
-        .stop_sequences
-        .as_ref()
-        .filter(|sequences| !sequences.is_empty())
-    {
-        extra_body.insert("stop".to_string(), json!(stop_sequences));
-    }
+    let thinking_on = matches!(
+        request.thinking.as_ref(),
+        Some(AnthropicThinking::Enabled { .. } | AnthropicThinking::Adaptive { .. })
+    );
+    let (reasoning, extra_body) = convert_thinking(&request.thinking);
+    // Route Anthropic stop_sequences through the same normalize_stop gate as the
+    // Chat path so OPENAI_MAX_STOP_SEQUENCES=4 → 400 (and empty-drop) apply here too.
+    // Assign to the typed field instead of smuggling raw into extra_body["stop"].
+    let stop = crate::models::chat::normalize_stop(request.stop_sequences)?;
     let tool_choice = convert_tool_choice(request.tool_choice);
     let metadata = convert_metadata(request.metadata)?;
+    let reasoning =
+        apply_output_config_effort(reasoning, &request.thinking, &request.output_config);
     let text = convert_output_config(request.output_config)?;
     let max_output_tokens = request.max_tokens.map(|value| {
         i64::try_from(value)
@@ -52,8 +56,9 @@ pub fn convert_request(request: AnthropicRequest) -> AppResult<ResponsesRequest>
         input,
         tools,
         tool_choice,
-        parallel_tool_calls: false,
+        parallel_tool_calls: None,
         reasoning,
+        thinking: Some(thinking_on),
         store: false,
         stream: true,
         include: Vec::new(),
@@ -69,7 +74,7 @@ pub fn convert_request(request: AnthropicRequest) -> AppResult<ResponsesRequest>
         presence_penalty: None,
         truncation: None,
         metadata,
-        stop: None,
+        stop,
         extra_body,
     })
 }
@@ -128,14 +133,62 @@ fn convert_output_config(output_config: Option<Value>) -> AppResult<Option<TextC
     }))
 }
 
+/// Adaptive-thinking effort override.
+///
+/// Claude Code's `/effort` command rides on `output_config.effort`. When the
+/// caller leaves thinking *adaptive* (no fixed `budget_tokens`), this is the
+/// only signal for how hard to reason, so it sets the canonical
+/// `reasoning.effort`. When thinking is `enabled` the budget already pins the
+/// effort (see `convert_thinking`), so the field is ignored to avoid fighting
+/// the explicit budget; it is likewise ignored when reasoning is off. The raw
+/// effort string is passed through unvalidated — lowering
+/// (`responses_to_chat::normalize_reasoning_effort`) only normalizes
+/// case/whitespace, and the upstream LEAF (`upstream::finalize_request_for_backend`)
+/// then maps it per-model (`reasoning_effort_map`) or clamps unsupported values
+/// like `max`/`xhigh`, keeping this conversion pure.
+fn apply_output_config_effort(
+    reasoning: Option<ReasoningRequest>,
+    thinking: &Option<AnthropicThinking>,
+    output_config: &Option<Value>,
+) -> Option<ReasoningRequest> {
+    if !matches!(thinking, Some(AnthropicThinking::Adaptive { .. })) {
+        return reasoning;
+    }
+    let Some(effort) = output_config_effort(output_config) else {
+        return reasoning;
+    };
+    Some(ReasoningRequest {
+        effort: Some(effort),
+        summary: reasoning.and_then(|reasoning| reasoning.summary),
+    })
+}
+
+/// Pull the raw `output_config.effort` string out of the request. Any non-empty
+/// value (trimmed) passes through verbatim as canonical `reasoning.effort`;
+/// effort normalization is single-sourced in
+/// `responses_to_chat::normalize_reasoning_effort` (trim + lowercase only — it
+/// no longer clamps/maps), and the per-model clamp/map happens at the upstream
+/// leaf in `upstream::finalize_request_for_backend`. Only missing/empty/
+/// non-string values are dropped here so they cannot clobber a budget-derived
+/// effort.
+fn output_config_effort(output_config: &Option<Value>) -> Option<String> {
+    let effort = output_config
+        .as_ref()?
+        .as_object()?
+        .get("effort")?
+        .as_str()?
+        .trim();
+    (!effort.is_empty()).then(|| effort.to_string())
+}
+
 fn extract_system_text(system: &Option<AnthropicSystemContent>) -> String {
     match system {
         Some(AnthropicSystemContent::Text(text)) => strip_billing_nonce(text),
         Some(AnthropicSystemContent::Blocks(blocks)) => blocks
             .iter()
-            .filter_map(|block| match block {
+            .map(|block| match block {
                 crate::models::anthropic::AnthropicTextBlock::Text { text } => {
-                    Some(strip_billing_nonce(text))
+                    strip_billing_nonce(text)
                 }
             })
             .collect::<Vec<_>>()
@@ -156,29 +209,12 @@ fn convert_thinking(
         | AnthropicThinking::Adaptive { budget_tokens } => {
             let budget = budget_tokens.unwrap_or(10_000);
             let effort = thinking_effort_for_budget(budget);
-            let mut extra_body = BTreeMap::new();
-            extra_body.insert(
-                "reasoning".to_string(),
-                json!({
-                    "effort": effort,
-                    "enabled": true,
-                    "max_tokens": budget,
-                }),
-            );
-            extra_body.insert("enable_thinking".to_string(), Value::Bool(true));
-            extra_body.insert(
-                "chat_template_kwargs".to_string(),
-                json!({
-                    "enable_thinking": true,
-                    "clear_thinking": false,
-                }),
-            );
             (
                 Some(ReasoningRequest {
                     effort: Some(effort.to_string()),
                     summary: None,
                 }),
-                extra_body,
+                BTreeMap::new(),
             )
         }
     }
@@ -211,9 +247,16 @@ fn convert_message(
 ) -> AppResult<()> {
     match content {
         AnthropicContent::Text(text) => {
-            let text = normalize_message_text(role, text);
-            if !text.is_empty() {
-                items.push(text_message_item(role, &text));
+            if role == "user" {
+                let text = strip_date_injection(text);
+                if !text.is_empty() {
+                    items.push(text_message_item(role, &text));
+                }
+            } else {
+                let text = normalize_message_text(role, text);
+                if !text.is_empty() {
+                    items.push(text_message_item(role, &text));
+                }
             }
         }
         AnthropicContent::Blocks(blocks) => {
@@ -233,10 +276,13 @@ fn convert_message(
             for block in blocks {
                 match block {
                     AnthropicContentBlock::Text { text } => {
-                        let text = normalize_message_text(role, text);
                         if role == "user" {
-                            content_items.push(ContentItem::InputText { text });
+                            let text = strip_date_injection(text);
+                            if !text.is_empty() {
+                                content_items.push(ContentItem::InputText { text });
+                            }
                         } else {
+                            let text = normalize_message_text(role, text);
                             content_items.push(ContentItem::OutputText { text });
                         }
                     }
@@ -245,18 +291,7 @@ fn convert_message(
                     }
                     AnthropicContentBlock::ToolUse { id, name, input } => {
                         flush_message(items, &mut content_items);
-                        let arguments = serde_json::to_string(input).map_err(|err| {
-                            AppError::bad_request(format!(
-                                "failed to serialize tool_use input: {err}"
-                            ))
-                        })?;
-                        items.push(ResponseItem::FunctionCall {
-                            id: None,
-                            name: name.clone(),
-                            namespace: None,
-                            arguments,
-                            call_id: id.clone(),
-                        });
+                        push_function_call(items, id, name, input)?;
                     }
                     AnthropicContentBlock::ToolResult {
                         tool_use_id,
@@ -278,6 +313,20 @@ fn convert_message(
                             });
                         }
                     }
+                    AnthropicContentBlock::ServerToolUse { id, name, input } => {
+                        flush_message(items, &mut content_items);
+                        push_function_call(items, id, name, input)?;
+                    }
+                    AnthropicContentBlock::WebSearchToolResult {
+                        tool_use_id,
+                        content,
+                    } => {
+                        flush_message(items, &mut content_items);
+                        items.push(ResponseItem::FunctionCallOutput {
+                            call_id: tool_use_id.clone(),
+                            output: content.clone(),
+                        });
+                    }
                     AnthropicContentBlock::Thinking {
                         thinking,
                         signature,
@@ -289,17 +338,55 @@ fn convert_message(
                             content: Some(vec![ReasoningContentItem::ReasoningText {
                                 text: thinking.clone(),
                             }]),
+                            // Strip empty AND our own synthetic marker (C2):
+                            // a client that round-trips a thinking block we
+                            // signed ourselves (no real upstream signature)
+                            // must never have it re-forwarded upstream as if
+                            // it were a genuine Anthropic signature -- a
+                            // proxy can't mint one, and it's meaningless
+                            // (possibly misleading) to any upstream. Genuine,
+                            // non-empty signatures still forward unchanged.
                             encrypted_content: signature
                                 .as_ref()
-                                .filter(|signature| !signature.is_empty())
+                                .filter(|signature| {
+                                    !signature.is_empty()
+                                        && !signature.starts_with(SYNTHETIC_SIGNATURE_PREFIX)
+                                })
                                 .cloned(),
                         });
+                    }
+                    AnthropicContentBlock::RedactedThinking { .. } => {
+                        // Opaque Anthropic redacted-thinking payloads are only
+                        // meaningful to Anthropic. Accept replayed histories
+                        // from Claude Code without forwarding unreadable data
+                        // to OpenAI-compatible upstreams.
+                    }
+                    AnthropicContentBlock::Other(value) => {
+                        content_items.push(ContentItem::Other(value.clone()));
                     }
                 }
             }
             flush_message(items, &mut content_items);
         }
     }
+    Ok(())
+}
+
+fn push_function_call(
+    items: &mut Vec<ResponseItem>,
+    call_id: &str,
+    name: &str,
+    input: &Value,
+) -> AppResult<()> {
+    let arguments = serde_json::to_string(input)
+        .map_err(|err| AppError::bad_request(format!("failed to serialize tool input: {err}")))?;
+    items.push(ResponseItem::FunctionCall {
+        id: None,
+        name: name.to_string(),
+        namespace: None,
+        arguments,
+        call_id: call_id.to_string(),
+    });
     Ok(())
 }
 
@@ -570,7 +657,152 @@ mod tests {
     }
 
     #[test]
-    fn converts_stop_sequences_to_extra_body_stop() {
+    fn preserves_claude_code_skill_listing_in_user_turns() {
+        let skill_listing = concat!(
+            "- deep-research: Deep research harness. Use when the user wants research.\n",
+            "- update-config: Configure settings. Use when the user asks to update config.\n",
+            "- security-review: Review a diff for security problems. Invoke with the request."
+        );
+        let request = AnthropicRequest {
+            model: "claude-3-5-sonnet-20241022".to_string(),
+            max_tokens: Some(1024),
+            system: Some(AnthropicSystemContent::Text(
+                "Base instructions.".to_string(),
+            )),
+            messages: vec![
+                AnthropicMessage {
+                    role: "user".to_string(),
+                    content: AnthropicContent::Text("hello".to_string()),
+                },
+                AnthropicMessage {
+                    role: "user".to_string(),
+                    content: AnthropicContent::Text(skill_listing.to_string()),
+                },
+            ],
+            tools: None,
+            tool_choice: None,
+            stream: false,
+            temperature: None,
+            top_p: None,
+            top_k: None,
+            stop_sequences: None,
+            metadata: None,
+            thinking: None,
+            output_config: None,
+        };
+
+        let result = convert_request(request).expect("convert");
+        assert_eq!(result.instructions, "Base instructions.");
+        assert_eq!(result.input.len(), 2);
+        assert!(matches!(
+            &result.input[1],
+            ResponseItem::Message { role, content, .. }
+                if role == "user"
+                    && matches!(&content[0], ContentItem::InputText { text } if text.contains("deep-research"))
+        ));
+    }
+
+    #[test]
+    fn preserves_claude_code_system_history_role() {
+        let skill_listing = concat!(
+            "The following skills are available for use with the Skill tool:\n\n",
+            "- deep-research: Deep research harness. Use when the user wants research.\n",
+            "- update-config: Configure settings. Use when the user asks to update config.\n",
+            "- security-review: Review a diff for security problems. Invoke with the request."
+        );
+        let request = AnthropicRequest {
+            model: "claude-3-5-sonnet-20241022".to_string(),
+            max_tokens: Some(1024),
+            system: Some(AnthropicSystemContent::Text(
+                "Base instructions.".to_string(),
+            )),
+            messages: vec![
+                AnthropicMessage {
+                    role: "user".to_string(),
+                    content: AnthropicContent::Text("hello".to_string()),
+                },
+                AnthropicMessage {
+                    role: "system".to_string(),
+                    content: AnthropicContent::Text(skill_listing.to_string()),
+                },
+            ],
+            tools: None,
+            tool_choice: None,
+            stream: false,
+            temperature: None,
+            top_p: None,
+            top_k: None,
+            stop_sequences: None,
+            metadata: None,
+            thinking: None,
+            output_config: None,
+        };
+
+        let result = convert_request(request).expect("convert");
+        assert_eq!(result.instructions, "Base instructions.");
+        assert_eq!(result.input.len(), 2);
+        assert!(matches!(
+            &result.input[1],
+            ResponseItem::Message { role, content, .. }
+                if role == "system"
+                    && matches!(&content[0], ContentItem::OutputText { text } if text.contains("deep-research"))
+        ));
+    }
+
+    #[test]
+    fn preserves_claude_code_tagged_metadata_in_user_turns() {
+        let request = AnthropicRequest {
+            model: "claude-3-5-sonnet-20241022".to_string(),
+            max_tokens: Some(1024),
+            system: None,
+            messages: vec![
+                AnthropicMessage {
+                    role: "user".to_string(),
+                    content: AnthropicContent::Text(
+                        "<local-command-caveat>Do not answer local command output.</local-command-caveat>"
+                            .to_string(),
+                    ),
+                },
+                AnthropicMessage {
+                    role: "user".to_string(),
+                    content: AnthropicContent::Text(
+                        "<command-name>/clear</command-name>\n<command-message>clear</command-message>\n<command-args></command-args>"
+                            .to_string(),
+                    ),
+                },
+                AnthropicMessage {
+                    role: "user".to_string(),
+                    content: AnthropicContent::Text(
+                        "<system-reminder>Prefer concise answers.</system-reminder>\nhello"
+                            .to_string(),
+                    ),
+                },
+            ],
+            tools: None,
+            tool_choice: None,
+            stream: false,
+            temperature: None,
+            top_p: None,
+            top_k: None,
+            stop_sequences: None,
+            metadata: None,
+            thinking: None,
+            output_config: None,
+        };
+
+        let result = convert_request(request).expect("convert");
+        assert!(result.instructions.is_empty());
+        assert_eq!(result.input.len(), 3);
+        assert!(matches!(
+            &result.input[2],
+            ResponseItem::Message { role, content, .. }
+                if role == "user"
+                    && matches!(&content[0], ContentItem::InputText { text } if text.contains("system-reminder"))
+        ));
+    }
+
+    #[test]
+    fn converts_stop_sequences_to_typed_stop() {
         let request = AnthropicRequest {
             model: "claude-3-5-sonnet-20241022".to_string(),
             max_tokens: Some(64),
@@ -592,8 +824,8 @@ mod tests {
         };
 
         let result = convert_request(request).expect("convert");
-        assert_eq!(result.stop, None);
-        assert_eq!(result.extra_body.get("stop"), Some(&json!(["</decision>"])));
+        assert_eq!(result.stop, Some(vec!["</decision>".to_string()]));
+        assert!(!result.extra_body.contains_key("stop"));
     }
 
     #[test]
@@ -712,6 +944,62 @@ mod tests {
         assert!(
             matches!(fn_output, ResponseItem::FunctionCallOutput { call_id, .. } if call_id == "toolu_1")
         );
+    }
+
+    #[test]
+    fn accepts_replayed_server_tool_history_blocks() {
+        let request: AnthropicRequest = serde_json::from_value(json!({
+            "model": "claude-3-5-sonnet-20241022",
+            "max_tokens": 1024,
+            "messages": [
+                { "role": "user", "content": "Search first." },
+                {
+                    "role": "assistant",
+                    "content": [
+                        { "type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": { "query": "weather seattle" } },
+                        {
+                            "type": "web_search_tool_result",
+                            "tool_use_id": "srvtoolu_1",
+                            "content": [
+                                { "type": "web_search_result", "url": "https://example.com/weather", "title": "Weather" }
+                            ]
+                        },
+                        { "type": "text", "text": "It is raining." }
+                    ]
+                },
+                { "role": "user", "content": "Why?" }
+            ]
+        }))
+        .expect("deserialize Anthropic server tool history");
+
+        let result = convert_request(request).expect("convert");
+        assert_eq!(result.input.len(), 5);
+        assert!(matches!(
+            &result.input[1],
+            ResponseItem::FunctionCall {
+                name,
+                call_id,
+                arguments,
+                ..
+            } if name == "web_search"
+                && call_id == "srvtoolu_1"
+                && arguments == "{\"query\":\"weather seattle\"}"
+        ));
+        assert!(matches!(
+            &result.input[2],
+            ResponseItem::FunctionCallOutput { call_id, output }
+                if call_id == "srvtoolu_1"
+                    && output[0]["type"] == "web_search_result"
+        ));
+        assert!(matches!(
+            &result.input[3],
+            ResponseItem::Message { role, content, .. }
+                if role == "assistant"
+                    && matches!(
+                        &content[0],
+                        ContentItem::OutputText { text } if text == "It is raining."
+                    )
+        ));
     }
 
     #[test]
@@ -844,22 +1132,7 @@ mod tests {
             result.reasoning.as_ref().unwrap().effort.as_deref(),
             Some("medium")
         );
-        assert_eq!(
-            result.extra_body.get("reasoning"),
-            Some(&json!({
-                "effort": "medium",
-                "enabled": true,
-                "max_tokens": 10000,
-            }))
-        );
-        assert_eq!(result.extra_body.get("enable_thinking"), Some(&json!(true)));
-        assert_eq!(
-            result.extra_body.get("chat_template_kwargs"),
-            Some(&json!({
-                "enable_thinking": true,
-                "clear_thinking": false,
-            }))
-        );
+        assert!(result.extra_body.is_empty());
     }
 
     #[test]
@@ -901,6 +1174,80 @@ mod tests {
                     ReasoningContentItem::ReasoningText { text } if text == "private chain"
             )
         ));
+    }
+
+    #[test]
+    fn ingress_strips_synthetic_thinking_signature_but_forwards_real_ones() {
+        // C2 round-trip (AGENTS.md "no new wire field without a round-trip
+        // test"): a client that echoes back one of OUR OWN synthetic-marked
+        // thinking signatures (minted by the egress converter when the
+        // upstream reasoning channel carried none, see
+        // `SYNTHETIC_SIGNATURE_PREFIX`) as history must never have it
+        // re-forwarded upstream as if it were a genuine Anthropic signature.
+        // A real signature must still forward unchanged.
+        let synthetic_signature = format!("{SYNTHETIC_SIGNATURE_PREFIX}deadbeef");
+        let request = AnthropicRequest {
+            model: "claude-3-5-sonnet-20241022".to_string(),
+            max_tokens: Some(1024),
+            system: None,
+            messages: vec![AnthropicMessage {
+                role: "assistant".to_string(),
+                content: AnthropicContent::Blocks(vec![
+                    AnthropicContentBlock::Thinking {
+                        thinking: "synthetic chain".to_string(),
+                        signature: Some(synthetic_signature),
+                    },
+                    AnthropicContentBlock::Thinking {
+                        thinking: "real chain".to_string(),
+                        signature: Some("abc123".to_string()),
+                    },
+                ]),
+            }],
+            tools: None,
+            tool_choice: None,
+            stream: true,
+            temperature: None,
+            top_p: None,
+            top_k: None,
+            stop_sequences: None,
+            metadata: None,
+            thinking: None,
+            output_config: None,
+        };
+
+        let result = convert_request(request).expect("convert");
+        assert_eq!(result.input.len(), 2);
+        assert!(
+            matches!(
+                &result.input[0],
+                ResponseItem::Reasoning {
+                    content: Some(content),
+                    encrypted_content: None,
+                    ..
+                } if matches!(
+                    &content[0],
+                    ReasoningContentItem::ReasoningText { text } if text == "synthetic chain"
+                )
+            ),
+            "a synthetic-prefixed signature must be stripped to None, got {:?}",
+            result.input[0]
+        );
+        assert!(
+            matches!(
+                &result.input[1],
+                ResponseItem::Reasoning {
+                    content: Some(content),
+                    encrypted_content: Some(signature),
+                    ..
+                } if signature == "abc123"
+                    && matches!(
+                        &content[0],
+                        ReasoningContentItem::ReasoningText { text } if text == "real chain"
+                    )
+            ),
+            "a genuine signature must still forward unchanged, got {:?}",
+            result.input[1]
+        );
     }
 
     #[test]

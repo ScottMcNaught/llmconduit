@@ -15,7 +15,7 @@ use std::path::PathBuf;
 #[derive(Debug, Parser)]
 #[command(
     name = "llmconduit",
-    version,
+    version = crate::VERSION,
     about = "LLM API gateway for translating, normalizing, and extending model traffic"
 )]
 pub struct Cli {
@@ -36,6 +36,11 @@ pub enum Commands {
         /// Dump raw model delta text to the terminal while the gateway is running.
         #[arg(long, default_value_t = false)]
         raw: bool,
+        /// Ad-hoc model route `NAME=URL[,UPSTREAM_MODEL]`, repeatable. NAME may be
+        /// a glob (e.g. `claude-opus-*`). Merged after the config file and env
+        /// (CLI wins); a malformed spec is a clean startup error.
+        #[arg(long = "model-route", value_name = "NAME=URL[,UPSTREAM_MODEL]")]
+        model_route: Vec<String>,
     },
     /// Run the interactive configuration flow and write a config file.
     Configure {
@@ -166,12 +171,21 @@ pub fn run_configure_flow(path: PathBuf) -> Result<PersistedConfig, String> {
         upstream_base_url,
         upstream_api_key,
         upstream_model: (!upstream_model.trim().is_empty()).then_some(upstream_model),
+        system_prompt_prefix: existing.system_prompt_prefix.clone(),
         upstream_request_log_path: (!upstream_request_log_path.trim().is_empty())
             .then_some(upstream_request_log_path),
+        // F1: not interactively prompted (an advanced, opt-in knob, like
+        // `debug_log_max_age_hours` below) -- just carried through unchanged.
+        turn_capture_dir: existing.turn_capture_dir.clone(),
         upstream_chat_kwargs,
+        upstreams: existing.upstreams.clone(),
         fallback_upstreams: existing.fallback_upstreams.clone(),
         upstream_failure_cooldown_secs: existing.upstream_failure_cooldown_secs,
+        strict_routing: existing.strict_routing,
+        model_profile_templates: existing.model_profile_templates.clone(),
         model_profiles: existing.model_profiles.clone(),
+        model_routes: existing.model_routes.clone(),
+        template_family: existing.template_family.clone(),
         brave_base_url,
         brave_api_key: (!brave_api_key.trim().is_empty()).then_some(brave_api_key),
         brave_max_results,
@@ -181,6 +195,17 @@ pub fn run_configure_flow(path: PathBuf) -> Result<PersistedConfig, String> {
         flatten_content: existing.flatten_content,
         max_replay_entries: existing.max_replay_entries,
         max_concurrent_upstream_requests: existing.max_concurrent_upstream_requests,
+        debug_log_max_age_hours: existing.debug_log_max_age_hours,
+        min_completion_tokens: existing.min_completion_tokens,
+        max_sse_frame_bytes: existing.max_sse_frame_bytes,
+        max_request_body_bytes: existing.max_request_body_bytes,
+        image_agent_enabled: existing.image_agent_enabled,
+        vision_url: existing.vision_url.clone(),
+        vision_model: existing.vision_model.clone(),
+        image_cache_max_size: existing.image_cache_max_size,
+        image_cache_ttl_secs: existing.image_cache_ttl_secs,
+        unsupported_image_policy: existing.unsupported_image_policy,
+        price_table: existing.price_table.clone(),
     };
 
     let should_write = Confirm::with_theme(&theme)

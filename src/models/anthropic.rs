@@ -1,7 +1,8 @@
 use serde::Deserialize;
 use serde::Serialize;
-use serde_json::json;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
+use serde_json::json;
 
 // ---------------------------------------------------------------------------
 // Default helpers
@@ -11,12 +12,38 @@ fn default_input_schema() -> Value {
     json!({"type": "object"})
 }
 
+fn default_object() -> Value {
+    json!({})
+}
+
+// ---------------------------------------------------------------------------
+// Shared constants
+// ---------------------------------------------------------------------------
+
+/// Marker prefix for a SYNTHETIC `thinking` block signature minted by this
+/// gateway when the upstream reasoning channel carried none (e.g. DeepSeek's
+/// `reasoning_content`, which has no signature field at all). Anthropic's real
+/// signatures are opaque values only Anthropic can mint -- a proxy can't
+/// produce a genuine one -- so this is a SHAPE-ONLY stand-in that satisfies
+/// clients expecting every `thinking` block to close with a non-empty
+/// `signature_delta`.
+///
+/// Referenced by BOTH sides of the wire:
+/// - egress (`adapters/responses_to_anthropic/mod.rs`): mints it when
+///   `flush_reasoning_as_thinking` has buffered text but no real signature.
+/// - ingress (`adapters/anthropic_to_responses.rs`): strips it back to `None`
+///   on the way to an upstream, so a client that echoes a `thinking` block
+///   with this marker back as history is never re-forwarded as if it were a
+///   genuine Anthropic signature.
+pub(crate) const SYNTHETIC_SIGNATURE_PREFIX: &str = "llmconduit-synthetic-v1:";
+
 // ---------------------------------------------------------------------------
 // Request types
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct AnthropicRequest {
+    #[serde(default, deserialize_with = "crate::models::chat::deserialize_model")]
     pub model: String,
     #[serde(default)]
     pub max_tokens: Option<u64>,
@@ -63,8 +90,7 @@ pub enum AnthropicContent {
     Blocks(Vec<AnthropicContentBlock>),
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[derive(Debug, Clone)]
 pub enum AnthropicContentBlock {
     Text {
         text: String,
@@ -79,16 +105,26 @@ pub enum AnthropicContentBlock {
     },
     Thinking {
         thinking: String,
-        #[serde(default)]
         signature: Option<String>,
+    },
+    RedactedThinking {
+        data: String,
     },
     ToolResult {
         tool_use_id: String,
-        #[serde(default)]
         content: Option<AnthropicContent>,
-        #[serde(default)]
         is_error: Option<bool>,
     },
+    ServerToolUse {
+        id: String,
+        name: String,
+        input: Value,
+    },
+    WebSearchToolResult {
+        tool_use_id: String,
+        content: Value,
+    },
+    Other(Value),
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -177,6 +213,130 @@ impl<'de> Deserialize<'de> for AnthropicContent {
     }
 }
 
+impl<'de> Deserialize<'de> for AnthropicContentBlock {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        let Some(kind) = value.get("type").and_then(Value::as_str) else {
+            return Ok(Self::Other(value));
+        };
+
+        match kind {
+            "text" => {
+                #[derive(Deserialize)]
+                struct TextBlock {
+                    text: String,
+                }
+
+                parse_block(value).map(|block: TextBlock| Self::Text { text: block.text })
+            }
+            "image" => {
+                #[derive(Deserialize)]
+                struct ImageBlock {
+                    source: AnthropicImageSource,
+                }
+
+                parse_block(value).map(|block: ImageBlock| Self::Image {
+                    source: block.source,
+                })
+            }
+            "tool_use" => {
+                #[derive(Deserialize)]
+                struct ToolUseBlock {
+                    id: String,
+                    name: String,
+                    input: Value,
+                }
+
+                parse_block(value).map(|block: ToolUseBlock| Self::ToolUse {
+                    id: block.id,
+                    name: block.name,
+                    input: block.input,
+                })
+            }
+            "thinking" => {
+                #[derive(Deserialize)]
+                struct ThinkingBlock {
+                    thinking: String,
+                    #[serde(default)]
+                    signature: Option<String>,
+                }
+
+                parse_block(value).map(|block: ThinkingBlock| Self::Thinking {
+                    thinking: block.thinking,
+                    signature: block.signature,
+                })
+            }
+            "redacted_thinking" => {
+                #[derive(Deserialize)]
+                struct RedactedThinkingBlock {
+                    data: String,
+                }
+
+                parse_block(value)
+                    .map(|block: RedactedThinkingBlock| Self::RedactedThinking { data: block.data })
+            }
+            "tool_result" => {
+                #[derive(Deserialize)]
+                struct ToolResultBlock {
+                    tool_use_id: String,
+                    #[serde(default)]
+                    content: Option<AnthropicContent>,
+                    #[serde(default)]
+                    is_error: Option<bool>,
+                }
+
+                parse_block(value).map(|block: ToolResultBlock| Self::ToolResult {
+                    tool_use_id: block.tool_use_id,
+                    content: block.content,
+                    is_error: block.is_error,
+                })
+            }
+            "server_tool_use" => {
+                #[derive(Deserialize)]
+                struct ServerToolUseBlock {
+                    id: String,
+                    name: String,
+                    #[serde(default = "default_object")]
+                    input: Value,
+                }
+
+                parse_block(value).map(|block: ServerToolUseBlock| Self::ServerToolUse {
+                    id: block.id,
+                    name: block.name,
+                    input: block.input,
+                })
+            }
+            "web_search_tool_result" => {
+                #[derive(Deserialize)]
+                struct WebSearchToolResultBlock {
+                    tool_use_id: String,
+                    #[serde(default)]
+                    content: Value,
+                }
+
+                parse_block(value).map(|block: WebSearchToolResultBlock| {
+                    Self::WebSearchToolResult {
+                        tool_use_id: block.tool_use_id,
+                        content: block.content,
+                    }
+                })
+            }
+            _ => Ok(Self::Other(value)),
+        }
+    }
+}
+
+fn parse_block<T, E>(value: Value) -> Result<T, E>
+where
+    T: DeserializeOwned,
+    E: serde::de::Error,
+{
+    serde_json::from_value(value).map_err(E::custom)
+}
+
 // ---------------------------------------------------------------------------
 // Streaming response types
 // ---------------------------------------------------------------------------
@@ -261,7 +421,7 @@ pub enum AnthropicDelta {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AnthropicMessageDeltaBody {
-    pub stop_reason: String,
+    pub stop_reason: Option<String>,
     pub stop_sequence: Option<Value>,
 }
 
@@ -271,11 +431,18 @@ pub struct AnthropicUsage {
     pub input_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_tokens_details: Option<AnthropicOutputTokensDetails>,
     /// Server-executed tool usage. Claude Code's "Did N searches" indicator
     /// reads `server_tool_use.web_search_requests`; omitted when no server-side
     /// search ran so token-only turns stay byte-identical.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub server_tool_use: Option<AnthropicServerToolUse>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AnthropicOutputTokensDetails {
+    pub thinking_tokens: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -357,6 +524,8 @@ pub enum AnthropicResponseContentBlock {
 pub struct AnthropicMessageUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_tokens_details: Option<AnthropicOutputTokensDetails>,
 }
 
 #[cfg(test)]

@@ -29,6 +29,7 @@ where
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResponsesRequest {
+    #[serde(default, deserialize_with = "crate::models::chat::deserialize_model")]
     pub model: String,
     #[serde(default)]
     pub instructions: String,
@@ -38,10 +39,15 @@ pub struct ResponsesRequest {
     pub tools: Vec<ToolSpec>,
     #[serde(default = "default_tool_choice")]
     pub tool_choice: Value,
-    #[serde(default)]
-    pub parallel_tool_calls: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel_tool_calls: Option<bool>,
     #[serde(default)]
     pub reasoning: Option<ReasoningRequest>,
+    /// Request-path thinking override resolved from an Anthropic model profile.
+    /// This is internal gateway state: native Responses/Chat clients continue to
+    /// control backend-specific thinking kwargs through their normal fields.
+    #[serde(skip)]
+    pub thinking: Option<bool>,
     #[serde(default = "default_store_true")]
     pub store: bool,
     #[serde(default)]
@@ -482,14 +488,81 @@ pub struct ResponseCreatedPayload {
     pub response: ResponseStub,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResponseStub {
     pub id: String,
+    /// An EARLY, coarse ESTIMATE of prompt input tokens
+    /// (`engine::estimate_input_tokens`,
+    /// ~4 bytes/token over the lowered upstream payload), threaded onto
+    /// `response.created` ONLY -- never `response.in_progress`, which reuses
+    /// this same struct via `ResponseCreatedPayload` -- so the Anthropic
+    /// streaming converter can seed `message_start.usage.input_tokens` with a
+    /// plausible non-zero value instead of a hardcoded `0`. The REAL upstream
+    /// tokenizer count is not known this early; it arrives later on
+    /// `response.completed`'s `usage` and always overrides this estimate at
+    /// the terminal event. `skip_serializing_if` keeps the OpenAI/Responses
+    /// wire shape byte-unchanged for any consumer that never reads this
+    /// additive, canonical-protocol-internal field.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub estimated_input_tokens: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ResponseCompletedPayload {
     pub response: ResponseResource,
+}
+
+/// Typed terminal reason for a canonical response (T7). The engine sets this
+/// from the upstream `finish_reason` at terminal emission; G8 reasoning-
+/// promotion gating reads it (`Stop` ⇒ clean stop ⇒ may promote reasoning to
+/// text) instead of string-matching the event type (`response.completed` vs
+/// `response.incomplete`), so a future non-stop terminal reason arriving as
+/// `response.completed` can no longer wrongly promote.
+///
+/// Serialized as a kebab/snake string on the wire (`"stop"`, `"length"`,
+/// `"tool_calls"`, `"content_filter"`, `"other"`). Unknown upstream finish
+/// reasons map to `Other` (non-clean ⇒ never promote).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalReason {
+    /// `finish_reason: stop` — a clean completion. The ONLY reason that permits
+    /// promoting a reasoning-only turn to a `text` block (G8).
+    Stop,
+    /// `finish_reason: length` — hit the output-token cap (`response.incomplete`,
+    /// `incomplete_details.reason: max_output_tokens`). Never promote.
+    Length,
+    /// `finish_reason: tool_calls` — the turn ended on a tool-call batch. Never
+    /// promote (the reasoning prefaced tools, not a final answer). Serialized as
+    /// `tool_calls` (matching the upstream finish_reason vocabulary), NOT
+    /// `tool_call` (which `rename_all = "snake_case"` would produce).
+    #[serde(rename = "tool_calls")]
+    ToolCall,
+    /// `finish_reason: content_filter` — upstream content filter blocked output.
+    /// Never promote.
+    ContentFilter,
+    /// Any other / unknown finish reason. Never promote (conservative: a reason
+    /// the gateway does not recognize is not a clean stop).
+    Other,
+}
+
+impl TerminalReason {
+    /// Whether this is a CLEAN STOP — the only terminal reason that permits G8
+    /// reasoning-promotion to a `text` block.
+    pub fn is_clean_stop(self) -> bool {
+        matches!(self, TerminalReason::Stop)
+    }
+
+    /// Map an upstream `finish_reason` string to a typed terminal reason.
+    /// Unknown/blank ⇒ `Other` (non-clean).
+    pub fn from_finish_reason(finish_reason: Option<&str>) -> Self {
+        match finish_reason {
+            Some("stop") => TerminalReason::Stop,
+            Some("length") => TerminalReason::Length,
+            Some("tool_calls") => TerminalReason::ToolCall,
+            Some("content_filter") => TerminalReason::ContentFilter,
+            _ => TerminalReason::Other,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -506,6 +579,18 @@ pub struct ResponseResource {
     pub metadata: Option<HashMap<String, Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub incomplete_details: Option<IncompleteDetails>,
+    /// Matched upstream stop string, when vLLM reports one. This internal
+    /// extension lets the Anthropic adapter distinguish a configured stop
+    /// sequence from a natural end-of-sequence completion.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_sequence: Option<String>,
+    /// Typed terminal reason (T7). `None` only on non-terminal `response`
+    /// resources (e.g. `response.created`); the terminal `response.completed` /
+    /// `response.incomplete` event always carries it so the Anthropic converter
+    /// can gate reasoning-promotion on `reason.is_clean_stop()` rather than the
+    /// event type string.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_reason: Option<TerminalReason>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -664,6 +749,70 @@ impl ResponseItem {
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
+
+    #[test]
+    fn terminal_reason_wire_strings_are_pinned() {
+        // Load-bearing wire contract: the engine serializes `TerminalReason` onto
+        // the terminal resource and the Anthropic converter re-reads these exact
+        // strings via `from_finish_reason`. The `ToolCall => "tool_calls"` case is
+        // the critical one — without `#[serde(rename = "tool_calls")]` snake_case
+        // would emit `"tool_call"`, silently degrading the converter to `Other`.
+        for (variant, expected) in [
+            (TerminalReason::Stop, "stop"),
+            (TerminalReason::Length, "length"),
+            (TerminalReason::ToolCall, "tool_calls"),
+            (TerminalReason::ContentFilter, "content_filter"),
+            (TerminalReason::Other, "other"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(variant).unwrap(),
+                serde_json::Value::String(expected.to_string()),
+                "wire string for {variant:?}",
+            );
+            // Belt-and-braces: producer spelling round-trips through the canonical
+            // mapper, so producer + consumer agree on every variant.
+            assert_eq!(
+                TerminalReason::from_finish_reason(Some(expected)),
+                variant,
+                "round-trip for {variant:?}",
+            );
+        }
+    }
+
+    /// C3 (AGENTS.md: no new wire field without a round-trip test): `ResponseStub`
+    /// gained `estimated_input_tokens` (the early G3 estimate the engine threads
+    /// onto `response.created` so the Anthropic converter can seed a non-zero
+    /// `message_start.usage.input_tokens`). PRESENT survives a
+    /// serialize -> deserialize round-trip; ABSENT (`None`) is OMITTED from the
+    /// wire entirely (not serialized as `null`), so the OpenAI/Responses shape
+    /// stays byte-unchanged for any caller that never reads this field.
+    #[test]
+    fn response_stub_estimated_input_tokens_round_trips_present_and_absent() {
+        let present = ResponseStub {
+            id: "resp_123".to_string(),
+            estimated_input_tokens: Some(20),
+        };
+        let value = serde_json::to_value(&present).expect("serialize present");
+        assert_eq!(value["estimated_input_tokens"], serde_json::json!(20));
+        let roundtripped: ResponseStub =
+            serde_json::from_value(value).expect("deserialize present");
+        assert_eq!(present, roundtripped);
+
+        let absent = ResponseStub {
+            id: "resp_456".to_string(),
+            estimated_input_tokens: None,
+        };
+        let value = serde_json::to_value(&absent).expect("serialize absent");
+        assert!(
+            !value
+                .as_object()
+                .unwrap()
+                .contains_key("estimated_input_tokens"),
+            "None must be OMITTED, not serialized as null: {value}"
+        );
+        let roundtripped: ResponseStub = serde_json::from_value(value).expect("deserialize absent");
+        assert_eq!(absent, roundtripped);
+    }
 
     #[test]
     fn response_item_message_serde_roundtrip() {
