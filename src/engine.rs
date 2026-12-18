@@ -2704,6 +2704,14 @@ impl Gateway {
             if tx.is_closed() || abort_token.is_cancelled() {
                 return Err(AppError::cancelled());
             }
+            // The upstream ran out of output tokens in the middle of a tool
+            // call. The round's tool calls were dropped by `finalize`, so nothing
+            // is handed off or run, and the turn ends as incomplete through the
+            // `length` finish reason. Argument deltas already streamed for the
+            // round stay delivered, without a completing event.
+            if finalized.truncated_tool_call {
+                break;
+            }
             if let Some(message) = finalized.internal_assistant_message.clone() {
                 push_shaped(&mut current_messages, message, roles)?;
             }
